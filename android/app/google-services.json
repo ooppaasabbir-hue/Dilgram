@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "1016558386567",
+    "project_id": "dilgram-bfd3d",
+    "storage_bucket": "dilgram-bfd3d.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1016558386567:android:c8162b946dace1e6482722",
+        "android_client_info": {
+          "package_name": "com.dilgram.app"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "1016558386567-shsdg9m3e5udu5ugi6flqr8p3ikqaka9.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAQ7Wdn0Jc4JJ95mmrRg_CWOUneOLf2dD4"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "1016558386567-shsdg9m3e5udu5ugi6flqr8p3ikqaka9.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
