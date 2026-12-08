@@ -1,0 +1,29 @@
+name: Build APK
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Create android project
+        run: flutter create --org com.dilgram --project-name dilgram --platforms=android .
+      - name: Patch gradle
+        run: |
+          sed -i 's/applicationId = ".*"/applicationId = "com.dilgram.app"/' android/app/build.gradle.kts
+          sed -i 's/minSdk = .*/minSdk = 23/' android/app/build.gradle.kts
+          sed -i '/id("com.android.application") version/a\    id("com.google.gms.google-services") version "4.4.2" apply false' android/settings.gradle.kts
+          sed -i '0,/id("com.android.application")/s//id("com.android.application")\n    id("com.google.gms.google-services")/' android/app/build.gradle.kts
+      - run: flutter pub get
+      - run: flutter build apk --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dilgram-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
