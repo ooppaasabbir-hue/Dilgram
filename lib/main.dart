@@ -1,25 +1,27 @@
-// DILGRAM v2 - put this whole file in lib/main.dart
+// DILGRAM v3 (Instagram-style dark UI) - put this whole file in lib/main.dart
 //
 // pubspec.yaml -> dependencies (same as before, nothing new):
-//   firebase_core: ^3.0.0
-//   firebase_auth: ^5.0.0
-//   cloud_firestore: ^5.0.0
-//   image_picker: ^1.0.0
-//   http: ^1.2.0
-//   video_player: ^2.8.0
+//   firebase_core, firebase_auth, cloud_firestore, image_picker, http, video_player
 //
-// NEW in this version:
-//  - Messages tab in bottom bar (chat list)
-//  - Pencil button to start a new chat (search users)
-//  - Chat screen: text, photo from gallery, photo from camera
-//  - Call + video call buttons in chat (UI only, real calling needs Agora/Zego)
-//  - Profile picture upload (tap your avatar on Profile)
-//  - Everyone's avatar shows on posts, chats and comments
+// WHAT IS IN THIS VERSION
+//  - Dark Instagram look, bottom bar with 5 icons and no labels:
+//    Home, Reels, Messages, Search, Profile photo
+//  - Home feed shows posts of people you follow + your own posts
+//  - Reels tab: swipe up/down through video posts
+//  - Search tab: explore grid of all posts, search users by username
+//  - Real follow system: Follow / Following button, live followers + following counts
+//  - Profile: posts / followers / following, Edit profile, Share profile, post grid,
+//    "Follow some accounts" suggestions
+//  - Other people's profiles: Follow + Message buttons
+//  - DMs: chat list, new chat, text + photo messages, call buttons (UI only)
+//  - Profile photo upload (tap your photo)
 //
-// Firestore rules must allow reads/writes on: users, posts, chats (test mode is fine for now)
+// Firestore rules must allow read/write on: users (and its subcollections
+// followers / following), posts, chats. Test mode is fine for now.
 
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -29,6 +31,13 @@ import 'package:video_player/video_player.dart';
 
 const cloudName = 'w02rz1p9';
 const uploadPreset = 'Dilgram';
+
+const kBg = Color(0xFF0B0F17);
+const kSurface = Color(0xFF232830);
+const kAccent = Color(0xFF4C5FEF);
+const kAccentLight = Color(0xFF7C8CFF);
+const kMuted = Color(0xFF9AA0AB);
+const kLine = Color(0xFF1E232C);
 
 final _db = FirebaseFirestore.instance;
 String get _myUid => FirebaseAuth.instance.currentUser!.uid;
@@ -56,7 +65,68 @@ Future<String> uploadMedia(XFile f) async {
 void _toast(BuildContext c, String t) =>
     ScaffoldMessenger.of(c).showSnackBar(SnackBar(content: Text(t)));
 
-// Shows a user's profile picture (live from Firestore)
+// newest first, sorted here so Firestore needs no extra index
+List<QueryDocumentSnapshot> _newestFirst(Iterable<QueryDocumentSnapshot> docs,
+    [String key = 'createdAt']) {
+  final l = docs.toList();
+  l.sort((a, b) {
+    final ta = (a.data() as Map<String, dynamic>)[key] as Timestamp?;
+    final tb = (b.data() as Map<String, dynamic>)[key] as Timestamp?;
+    if (ta == null && tb == null) return 0;
+    if (ta == null) return -1;
+    if (tb == null) return 1;
+    return tb.compareTo(ta);
+  });
+  return l;
+}
+
+// Cloudinary gives a picture of a video if you swap the extension for .jpg
+String thumbUrl(Map<String, dynamic> d) {
+  final u = (d['url'] ?? '').toString();
+  if (d['type'] == 'video') {
+    final i = u.lastIndexOf('.');
+    if (i > u.lastIndexOf('/')) return '${u.substring(0, i)}.jpg';
+  }
+  return u;
+}
+
+Future<void> toggleFollow(String target, bool following) async {
+  final me = _myUid;
+  final mine = _db.collection('users').doc(me).collection('following').doc(target);
+  final theirs = _db.collection('users').doc(target).collection('followers').doc(me);
+  final b = _db.batch();
+  if (following) {
+    b.delete(mine);
+    b.delete(theirs);
+  } else {
+    b.set(mine, {'at': FieldValue.serverTimestamp()});
+    b.set(theirs, {'at': FieldValue.serverTimestamp()});
+  }
+  await b.commit();
+}
+
+Future<void> pickAndUploadPfp(BuildContext context) async {
+  final f = await ImagePicker()
+      .pickImage(source: ImageSource.gallery, imageQuality: 80, maxWidth: 800);
+  if (f == null) return;
+  try {
+    final url = await uploadMedia(f);
+    await _db
+        .collection('users')
+        .doc(_myUid)
+        .set({'photoUrl': url}, SetOptions(merge: true));
+    if (context.mounted) _toast(context, 'Profile photo updated');
+  } catch (e) {
+    if (context.mounted) _toast(context, 'Error: $e');
+  }
+}
+
+void openProfile(BuildContext context, String uid) {
+  Navigator.push(
+      context, MaterialPageRoute(builder: (_) => UserProfilePage(uid: uid)));
+}
+
+// ---------------- SMALL WIDGETS ----------------
 class UserAvatar extends StatelessWidget {
   final String uid;
   final double radius;
@@ -71,9 +141,106 @@ class UserAvatar extends StatelessWidget {
         final url = (m?['photoUrl'] ?? '').toString();
         return CircleAvatar(
           radius: radius,
+          backgroundColor: kSurface,
           backgroundImage: url.isNotEmpty ? NetworkImage(url) : null,
-          child: url.isEmpty ? Icon(Icons.person, size: radius) : null,
+          child: url.isEmpty
+              ? Icon(Icons.person, size: radius, color: kMuted)
+              : null,
         );
+      },
+    );
+  }
+}
+
+class FollowButton extends StatelessWidget {
+  final String target;
+  final double? width;
+  const FollowButton({super.key, required this.target, this.width});
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<DocumentSnapshot>(
+      stream: _db
+          .collection('users')
+          .doc(_myUid)
+          .collection('following')
+          .doc(target)
+          .snapshots(),
+      builder: (c, s) {
+        final f = s.data?.exists ?? false;
+        return SizedBox(
+          width: width,
+          height: 34,
+          child: FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: f ? kSurface : kAccent,
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
+            onPressed: () => toggleFollow(target, f),
+            child: Text(f ? 'Following' : 'Follow',
+                style: const TextStyle(fontWeight: FontWeight.w600)),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _GreyBtn extends StatelessWidget {
+  final String label;
+  final VoidCallback onTap;
+  const _GreyBtn(this.label, this.onTap);
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 34,
+      child: FilledButton(
+        style: FilledButton.styleFrom(
+          backgroundColor: kSurface,
+          foregroundColor: Colors.white,
+          padding: EdgeInsets.zero,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        ),
+        onPressed: onTap,
+        child: Text(label, style: const TextStyle(fontWeight: FontWeight.w600)),
+      ),
+    );
+  }
+}
+
+class _Stat extends StatelessWidget {
+  final int n;
+  final String label;
+  const _Stat(this.n, this.label);
+
+  @override
+  Widget build(BuildContext context) => Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text('$n',
+              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
+          Text(label, style: const TextStyle(fontSize: 14)),
+        ],
+      );
+}
+
+class _CountStat extends StatelessWidget {
+  final Stream<QuerySnapshot> stream;
+  final String single;
+  final String plural;
+  const _CountStat(
+      {required this.stream, required this.single, required this.plural});
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<QuerySnapshot>(
+      stream: stream,
+      builder: (c, s) {
+        final n = s.data?.size ?? 0;
+        return _Stat(n, n == 1 ? single : plural);
       },
     );
   }
@@ -86,7 +253,17 @@ class DilgramApp extends StatelessWidget {
   Widget build(BuildContext context) => MaterialApp(
         title: 'Dilgram',
         debugShowCheckedModeBanner: false,
-        theme: ThemeData(useMaterial3: true, colorSchemeSeed: Colors.pink),
+        theme: ThemeData(
+          useMaterial3: true,
+          brightness: Brightness.dark,
+          scaffoldBackgroundColor: kBg,
+          colorScheme: const ColorScheme.dark(primary: kAccent, surface: kBg),
+          appBarTheme: const AppBarTheme(
+              backgroundColor: kBg,
+              elevation: 0,
+              scrolledUnderElevation: 0,
+              centerTitle: false),
+        ),
         home: StreamBuilder<User?>(
           stream: FirebaseAuth.instance.authStateChanges(),
           builder: (c, s) => s.hasData ? const HomePage() : const AuthPage(),
@@ -127,6 +304,8 @@ class _AuthPageState extends State<AuthPage> {
           'username': _name.text.trim(),
           'email': email,
           'photoUrl': '',
+          'name': '',
+          'bio': '',
           'createdAt': FieldValue.serverTimestamp(),
         });
       }
@@ -145,8 +324,8 @@ class _AuthPageState extends State<AuthPage> {
           padding: const EdgeInsets.all(24),
           child: Column(children: [
             const Text('Dilgram',
-                style: TextStyle(fontSize: 42, fontWeight: FontWeight.bold)),
-            const SizedBox(height: 24),
+                style: TextStyle(fontSize: 42, fontWeight: FontWeight.w800)),
+            const SizedBox(height: 28),
             if (!_login)
               TextField(
                   controller: _name,
@@ -169,6 +348,11 @@ class _AuthPageState extends State<AuthPage> {
               width: double.infinity,
               height: 48,
               child: FilledButton(
+                style: FilledButton.styleFrom(
+                    backgroundColor: kAccent,
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10))),
                 onPressed: _busy ? null : _submit,
                 child: _busy
                     ? const SizedBox(
@@ -180,9 +364,9 @@ class _AuthPageState extends State<AuthPage> {
             ),
             TextButton(
               onPressed: () => setState(() => _login = !_login),
-              child: Text(_login
-                  ? 'New here? Sign up'
-                  : 'Already have an account? Log in'),
+              child: Text(
+                  _login ? 'New here? Sign up' : 'Already have an account? Log in',
+                  style: const TextStyle(color: kAccentLight)),
             ),
           ]),
         ),
@@ -191,7 +375,7 @@ class _AuthPageState extends State<AuthPage> {
   }
 }
 
-// ---------------- HOME ----------------
+// ---------------- HOME + BOTTOM BAR ----------------
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
   @override
@@ -201,37 +385,104 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   int _i = 0;
 
+  PreferredSizeWidget? _appBar() {
+    switch (_i) {
+      case 0:
+        return AppBar(
+          title: const Text('Dilgram',
+              style: TextStyle(
+                  fontSize: 26,
+                  fontWeight: FontWeight.w800,
+                  fontStyle: FontStyle.italic)),
+          actions: [
+            IconButton(
+                icon: const Icon(Icons.add_box_outlined, size: 28),
+                onPressed: () => Navigator.push(context,
+                    MaterialPageRoute(builder: (_) => const UploadPage()))),
+          ],
+        );
+      case 1:
+        return AppBar(
+            title: const Text('Reels',
+                style: TextStyle(fontWeight: FontWeight.w700)));
+      case 2:
+        return AppBar(
+          title: const Text('Messages',
+              style: TextStyle(fontWeight: FontWeight.w700)),
+          actions: [
+            IconButton(
+                icon: const Icon(Icons.edit_outlined),
+                onPressed: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => const UsersPage(chat: true)))),
+          ],
+        );
+      default:
+        return null;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final pages = [
-      const FeedPage(),
-      const UploadPage(),
+      FeedPage(onFindPeople: () => setState(() => _i = 3)),
+      const ReelsPage(),
       const MessagesPage(),
+      const SearchPage(),
       const ProfilePage(),
     ];
-    final titles = ['Dilgram', 'New post', 'Messages', 'Profile'];
     return Scaffold(
-      appBar: AppBar(
-          title: Text(titles[_i],
-              style: const TextStyle(fontWeight: FontWeight.bold))),
-      body: pages[_i],
-      floatingActionButton: _i == 2
-          ? FloatingActionButton(
-              onPressed: () => Navigator.push(context,
-                  MaterialPageRoute(builder: (_) => const UsersPage())),
-              child: const Icon(Icons.edit),
-            )
-          : null,
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _i,
-        onDestinationSelected: (v) => setState(() => _i = v),
-        destinations: const [
-          NavigationDestination(icon: Icon(Icons.home), label: 'Home'),
-          NavigationDestination(icon: Icon(Icons.add_box), label: 'Post'),
-          NavigationDestination(
-              icon: Icon(Icons.chat_bubble_outline), label: 'Messages'),
-          NavigationDestination(icon: Icon(Icons.person), label: 'Profile'),
-        ],
+      appBar: _appBar(),
+      body: _i >= 3 ? SafeArea(bottom: false, child: pages[_i]) : pages[_i],
+      bottomNavigationBar: _NavBar(index: _i, onTap: (v) => setState(() => _i = v)),
+    );
+  }
+}
+
+class _NavBar extends StatelessWidget {
+  final int index;
+  final ValueChanged<int> onTap;
+  const _NavBar({required this.index, required this.onTap});
+
+  Widget _item(int i, Widget child) => Expanded(
+        child: InkWell(
+          onTap: () => onTap(i),
+          child: Center(child: child),
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: const BoxDecoration(
+          color: kBg, border: Border(top: BorderSide(color: kLine))),
+      child: SafeArea(
+        top: false,
+        child: SizedBox(
+          height: 56,
+          child: Row(children: [
+            _item(0, Icon(index == 0 ? Icons.home_filled : Icons.home_outlined, size: 29)),
+            _item(1, Icon(index == 1 ? Icons.smart_display : Icons.smart_display_outlined, size: 28)),
+            _item(
+                2,
+                Transform.rotate(
+                    angle: -0.5,
+                    child: Icon(index == 2 ? Icons.send : Icons.send_outlined, size: 26))),
+            _item(3, Icon(Icons.search, size: index == 3 ? 32 : 28)),
+            _item(
+                4,
+                Container(
+                  padding: const EdgeInsets.all(2),
+                  decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      border: Border.all(
+                          color: index == 4 ? Colors.white : Colors.transparent,
+                          width: 2)),
+                  child: UserAvatar(uid: _myUid, radius: 12),
+                )),
+          ]),
+        ),
       ),
     );
   }
@@ -239,23 +490,49 @@ class _HomePageState extends State<HomePage> {
 
 // ---------------- FEED ----------------
 class FeedPage extends StatelessWidget {
-  const FeedPage({super.key});
+  final VoidCallback onFindPeople;
+  const FeedPage({super.key, required this.onFindPeople});
 
   @override
   Widget build(BuildContext context) {
     return StreamBuilder<QuerySnapshot>(
-      stream: _db
-          .collection('posts')
-          .orderBy('createdAt', descending: true)
-          .snapshots(),
-      builder: (c, s) {
-        if (s.hasError) return Center(child: Text('Error: ${s.error}'));
-        if (!s.hasData) return const Center(child: CircularProgressIndicator());
-        final docs = s.data!.docs;
-        if (docs.isEmpty) return const Center(child: Text('No posts yet'));
-        return ListView.builder(
-          itemCount: docs.length,
-          itemBuilder: (c, i) => PostCard(doc: docs[i]),
+      stream: _db.collection('users').doc(_myUid).collection('following').snapshots(),
+      builder: (c, fs) {
+        final ids = <String>{_myUid, ...?fs.data?.docs.map((e) => e.id)};
+        return StreamBuilder<QuerySnapshot>(
+          stream: _db
+              .collection('posts')
+              .orderBy('createdAt', descending: true)
+              .snapshots(),
+          builder: (c, s) {
+            if (s.hasError) return Center(child: Text('Error: ${s.error}'));
+            if (!s.hasData) return const Center(child: CircularProgressIndicator());
+            final docs = s.data!.docs
+                .where((x) =>
+                    ids.contains((x.data() as Map<String, dynamic>)['uid']))
+                .toList();
+            if (docs.isEmpty) {
+              return Center(
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  const Icon(Icons.people_outline, size: 64, color: kMuted),
+                  const SizedBox(height: 12),
+                  const Text('Follow people to see their posts here',
+                      style: TextStyle(fontSize: 16)),
+                  const SizedBox(height: 16),
+                  FilledButton(
+                    style: FilledButton.styleFrom(
+                        backgroundColor: kAccent, foregroundColor: Colors.white),
+                    onPressed: onFindPeople,
+                    child: const Text('Find people'),
+                  ),
+                ]),
+              );
+            }
+            return ListView.builder(
+              itemCount: docs.length,
+              itemBuilder: (c, i) => PostCard(doc: docs[i]),
+            );
+          },
         );
       },
     );
@@ -263,66 +540,125 @@ class FeedPage extends StatelessWidget {
 }
 
 class PostCard extends StatelessWidget {
-  final QueryDocumentSnapshot doc;
+  final DocumentSnapshot doc;
   const PostCard({super.key, required this.doc});
 
   @override
   Widget build(BuildContext context) {
-    final d = doc.data() as Map<String, dynamic>;
-    final uid = _myUid;
+    final d = doc.data() as Map<String, dynamic>? ?? {};
+    final me = _myUid;
     final likes = List<String>.from(d['likes'] ?? []);
-    final liked = likes.contains(uid);
+    final liked = likes.contains(me);
     final caption = (d['caption'] ?? '').toString();
+    final owner = (d['uid'] ?? '').toString();
+    final url = (d['url'] ?? '').toString();
 
-    return Card(
-      margin: const EdgeInsets.symmetric(vertical: 8),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        ListTile(
-          leading: UserAvatar(uid: (d['uid'] ?? 'none').toString()),
-          title: Text(d['username'] ?? 'user',
-              style: const TextStyle(fontWeight: FontWeight.w600)),
+    void like() {
+      if (!liked) {
+        doc.reference.update({'likes': FieldValue.arrayUnion([me])});
+      }
+    }
+
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      InkWell(
+        onTap: owner.isEmpty ? null : () => openProfile(context, owner),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          child: Row(children: [
+            UserAvatar(uid: owner.isEmpty ? 'none' : owner, radius: 16),
+            const SizedBox(width: 10),
+            Text((d['username'] ?? 'user').toString(),
+                style: const TextStyle(fontWeight: FontWeight.w600)),
+          ]),
         ),
-        d['type'] == 'video'
-            ? VideoTile(url: d['url'])
-            : Image.network(d['url'],
-                width: double.infinity,
-                fit: BoxFit.cover,
-                loadingBuilder: (c, w, p) => p == null
-                    ? w
-                    : const SizedBox(
-                        height: 250,
-                        child: Center(child: CircularProgressIndicator()))),
-        Row(children: [
-          IconButton(
-            icon: Icon(liked ? Icons.favorite : Icons.favorite_border,
-                color: liked ? Colors.red : null),
-            onPressed: () => doc.reference.update({
-              'likes': liked
-                  ? FieldValue.arrayRemove([uid])
-                  : FieldValue.arrayUnion([uid])
-            }),
-          ),
-          Text('${likes.length}'),
-          IconButton(
-            icon: const Icon(Icons.mode_comment_outlined),
-            onPressed: () => showModalBottomSheet(
-              context: context,
-              isScrollControlled: true,
-              builder: (_) => CommentsSheet(postRef: doc.reference),
+      ),
+      d['type'] == 'video'
+          ? VideoTile(url: url)
+          : GestureDetector(
+              onDoubleTap: like,
+              child: Image.network(url,
+                  width: double.infinity,
+                  fit: BoxFit.cover,
+                  errorBuilder: (c, e, s) => Container(
+                      height: 250,
+                      color: kSurface,
+                      child: const Icon(Icons.broken_image, color: kMuted)),
+                  loadingBuilder: (c, w, p) => p == null
+                      ? w
+                      : const SizedBox(
+                          height: 250,
+                          child: Center(child: CircularProgressIndicator()))),
             ),
+      Row(children: [
+        IconButton(
+          icon: Icon(liked ? Icons.favorite : Icons.favorite_border,
+              color: liked ? Colors.red : null, size: 28),
+          onPressed: () => doc.reference.update({
+            'likes': liked
+                ? FieldValue.arrayRemove([me])
+                : FieldValue.arrayUnion([me])
+          }),
+        ),
+        IconButton(
+          icon: const Icon(Icons.mode_comment_outlined, size: 26),
+          onPressed: () => showModalBottomSheet(
+            context: context,
+            isScrollControlled: true,
+            builder: (_) => CommentsSheet(postRef: doc.reference),
           ),
-        ]),
-        if (caption.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-            child: Text('${d['username']}  $caption'),
-          ),
+        ),
       ]),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14),
+        child: Text('${likes.length} ${likes.length == 1 ? 'like' : 'likes'}',
+            style: const TextStyle(fontWeight: FontWeight.w600)),
+      ),
+      if (caption.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 4, 14, 0),
+          child: Text.rich(TextSpan(children: [
+            TextSpan(
+                text: '${d['username'] ?? 'user'}  ',
+                style: const TextStyle(fontWeight: FontWeight.w600)),
+            TextSpan(text: caption),
+          ])),
+        ),
+      InkWell(
+        onTap: () => showModalBottomSheet(
+          context: context,
+          isScrollControlled: true,
+          builder: (_) => CommentsSheet(postRef: doc.reference),
+        ),
+        child: const Padding(
+          padding: EdgeInsets.fromLTRB(14, 6, 14, 16),
+          child: Text('View comments', style: TextStyle(color: kMuted)),
+        ),
+      ),
+    ]);
+  }
+}
+
+class PostViewPage extends StatelessWidget {
+  final DocumentReference ref;
+  const PostViewPage({super.key, required this.ref});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Post')),
+      body: StreamBuilder<DocumentSnapshot>(
+        stream: ref.snapshots(),
+        builder: (c, s) {
+          if (!s.hasData) return const Center(child: CircularProgressIndicator());
+          if (!s.data!.exists) return const Center(child: Text('Post not found'));
+          return SingleChildScrollView(child: PostCard(doc: s.data!));
+        },
+      ),
     );
   }
 }
 
-// ---------------- VIDEO ----------------
+// ---------------- VIDEO (inside feed) ----------------
 class VideoTile extends StatefulWidget {
   final String url;
   const VideoTile({super.key, required this.url});
@@ -355,14 +691,162 @@ class _VideoTileState extends State<VideoTile> {
           height: 250, child: Center(child: CircularProgressIndicator()));
     }
     return GestureDetector(
-      onTap: () =>
-          setState(() => _c.value.isPlaying ? _c.pause() : _c.play()),
+      onTap: () => setState(() {
+        if (_c.value.isPlaying) {
+          _c.pause();
+        } else {
+          _c.play();
+        }
+      }),
       child: AspectRatio(
         aspectRatio: _c.value.aspectRatio,
         child: Stack(alignment: Alignment.center, children: [
           VideoPlayer(_c),
           if (!_c.value.isPlaying)
             const Icon(Icons.play_circle, size: 64, color: Colors.white70),
+        ]),
+      ),
+    );
+  }
+}
+
+// ---------------- REELS ----------------
+class ReelsPage extends StatelessWidget {
+  const ReelsPage({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<QuerySnapshot>(
+      stream: _db
+          .collection('posts')
+          .orderBy('createdAt', descending: true)
+          .snapshots(),
+      builder: (c, s) {
+        if (s.hasError) return Center(child: Text('Error: ${s.error}'));
+        if (!s.hasData) return const Center(child: CircularProgressIndicator());
+        final docs = s.data!.docs
+            .where((x) => (x.data() as Map<String, dynamic>)['type'] == 'video')
+            .toList();
+        if (docs.isEmpty) return const Center(child: Text('No reels yet'));
+        return PageView.builder(
+          scrollDirection: Axis.vertical,
+          itemCount: docs.length,
+          itemBuilder: (c, i) =>
+              ReelItem(key: ValueKey(docs[i].id), doc: docs[i]),
+        );
+      },
+    );
+  }
+}
+
+class ReelItem extends StatefulWidget {
+  final DocumentSnapshot doc;
+  const ReelItem({super.key, required this.doc});
+  @override
+  State<ReelItem> createState() => _ReelItemState();
+}
+
+class _ReelItemState extends State<ReelItem> {
+  late VideoPlayerController _c;
+
+  Map<String, dynamic> get _d =>
+      widget.doc.data() as Map<String, dynamic>? ?? {};
+
+  @override
+  void initState() {
+    super.initState();
+    _c = VideoPlayerController.networkUrl(Uri.parse((_d['url'] ?? '').toString()))
+      ..setLooping(true)
+      ..initialize().then((_) {
+        if (mounted) {
+          setState(() {});
+          _c.play();
+        }
+      });
+  }
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final likes = List<String>.from(_d['likes'] ?? []);
+    final liked = likes.contains(_myUid);
+    final caption = (_d['caption'] ?? '').toString();
+    final ready = _c.value.isInitialized;
+    return GestureDetector(
+      onTap: () {
+        if (!ready) return;
+        setState(() {
+          if (_c.value.isPlaying) {
+            _c.pause();
+          } else {
+            _c.play();
+          }
+        });
+      },
+      child: Container(
+        color: Colors.black,
+        child: Stack(fit: StackFit.expand, children: [
+          if (ready)
+            FittedBox(
+              fit: BoxFit.cover,
+              clipBehavior: Clip.hardEdge,
+              child: SizedBox(
+                  width: _c.value.size.width,
+                  height: _c.value.size.height,
+                  child: VideoPlayer(_c)),
+            )
+          else
+            const Center(child: CircularProgressIndicator()),
+          if (ready && !_c.value.isPlaying)
+            const Center(
+                child: Icon(Icons.play_arrow, size: 80, color: Colors.white70)),
+          Positioned(
+            right: 8,
+            bottom: 24,
+            child: Column(children: [
+              IconButton(
+                icon: Icon(liked ? Icons.favorite : Icons.favorite_border,
+                    color: liked ? Colors.red : Colors.white, size: 32),
+                onPressed: () => widget.doc.reference.update({
+                  'likes': liked
+                      ? FieldValue.arrayRemove([_myUid])
+                      : FieldValue.arrayUnion([_myUid])
+                }),
+              ),
+              Text('${likes.length}'),
+              const SizedBox(height: 8),
+              IconButton(
+                icon: const Icon(Icons.mode_comment_outlined,
+                    color: Colors.white, size: 30),
+                onPressed: () => showModalBottomSheet(
+                  context: context,
+                  isScrollControlled: true,
+                  builder: (_) => CommentsSheet(postRef: widget.doc.reference),
+                ),
+              ),
+            ]),
+          ),
+          Positioned(
+            left: 14,
+            right: 80,
+            bottom: 24,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text((_d['username'] ?? 'user').toString(),
+                    style: const TextStyle(
+                        fontWeight: FontWeight.w700, fontSize: 16)),
+                if (caption.isNotEmpty)
+                  Text(caption, maxLines: 2, overflow: TextOverflow.ellipsis),
+              ],
+            ),
+          ),
         ]),
       ),
     );
@@ -383,15 +867,14 @@ class _CommentsSheetState extends State<CommentsSheet> {
   Future<void> _send() async {
     final text = _c.text.trim();
     if (text.isEmpty) return;
-    final u = FirebaseAuth.instance.currentUser!;
-    final prof = await _db.collection('users').doc(u.uid).get();
+    _c.clear();
+    final prof = await _db.collection('users').doc(_myUid).get();
     await widget.postRef.collection('comments').add({
       'text': text,
-      'uid': u.uid,
+      'uid': _myUid,
       'username': prof.data()?['username'] ?? 'user',
       'createdAt': FieldValue.serverTimestamp(),
     });
-    _c.clear();
   }
 
   @override
@@ -399,10 +882,10 @@ class _CommentsSheetState extends State<CommentsSheet> {
     return Padding(
       padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
       child: SizedBox(
-        height: 420,
+        height: 440,
         child: Column(children: [
           const Padding(
-              padding: EdgeInsets.all(12),
+              padding: EdgeInsets.all(14),
               child: Text('Comments',
                   style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16))),
           Expanded(
@@ -439,10 +922,16 @@ class _CommentsSheetState extends State<CommentsSheet> {
               Expanded(
                   child: TextField(
                       controller: _c,
-                      decoration: const InputDecoration(
+                      decoration: InputDecoration(
                           hintText: 'Add a comment...',
-                          border: OutlineInputBorder()))),
-              IconButton(icon: const Icon(Icons.send), onPressed: _send),
+                          isDense: true,
+                          contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 16, vertical: 12),
+                          border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(24))))),
+              IconButton(
+                  icon: const Icon(Icons.send, color: kAccentLight),
+                  onPressed: _send),
             ]),
           ),
         ]),
@@ -495,11 +984,10 @@ class _UploadPageState extends State<UploadPage> {
         'likes': [],
         'createdAt': FieldValue.serverTimestamp(),
       });
-      setState(() {
-        _file = null;
-        _cap.clear();
-      });
-      if (mounted) _toast(context, 'Posted!');
+      if (mounted) {
+        _toast(context, 'Posted!');
+        Navigator.pop(context);
+      }
     } catch (e) {
       if (mounted) _toast(context, 'Error: $e');
     } finally {
@@ -509,56 +997,697 @@ class _UploadPageState extends State<UploadPage> {
 
   @override
   Widget build(BuildContext context) {
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(16),
-      child: Column(children: [
-        Row(children: [
-          Expanded(
-              child: OutlinedButton.icon(
-                  onPressed: () => _pick(false),
-                  icon: const Icon(Icons.photo),
-                  label: const Text('Photo'))),
-          const SizedBox(width: 12),
-          Expanded(
-              child: OutlinedButton.icon(
-                  onPressed: () => _pick(true),
-                  icon: const Icon(Icons.videocam),
-                  label: const Text('Video'))),
-        ]),
-        const SizedBox(height: 16),
-        if (_file != null)
-          Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-                border: Border.all(color: Colors.grey),
-                borderRadius: BorderRadius.circular(8)),
-            child: Row(children: [
-              Icon(_video ? Icons.videocam : Icons.photo),
-              const SizedBox(width: 8),
-              Expanded(
-                  child: Text(_file!.name, overflow: TextOverflow.ellipsis)),
-            ]),
+    return Scaffold(
+      appBar: AppBar(title: const Text('New post')),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(16),
+        child: Column(children: [
+          Row(children: [
+            Expanded(
+                child: OutlinedButton.icon(
+                    onPressed: () => _pick(false),
+                    icon: const Icon(Icons.photo),
+                    label: const Text('Photo'))),
+            const SizedBox(width: 12),
+            Expanded(
+                child: OutlinedButton.icon(
+                    onPressed: () => _pick(true),
+                    icon: const Icon(Icons.videocam),
+                    label: const Text('Video'))),
+          ]),
+          const SizedBox(height: 16),
+          if (_file != null)
+            Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                  border: Border.all(color: kMuted),
+                  borderRadius: BorderRadius.circular(8)),
+              child: Row(children: [
+                Icon(_video ? Icons.videocam : Icons.photo),
+                const SizedBox(width: 8),
+                Expanded(
+                    child: Text(_file!.name, overflow: TextOverflow.ellipsis)),
+              ]),
+            ),
+          const SizedBox(height: 16),
+          TextField(
+              controller: _cap,
+              maxLines: 3,
+              decoration: const InputDecoration(
+                  labelText: 'Caption', border: OutlineInputBorder())),
+          const SizedBox(height: 16),
+          SizedBox(
+            width: double.infinity,
+            height: 48,
+            child: FilledButton(
+              style: FilledButton.styleFrom(
+                  backgroundColor: kAccent,
+                  foregroundColor: Colors.white,
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10))),
+              onPressed: _busy ? null : _post,
+              child: _busy
+                  ? const SizedBox(
+                      height: 20,
+                      width: 20,
+                      child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Text('Share'),
+            ),
           ),
-        const SizedBox(height: 16),
-        TextField(
-            controller: _cap,
-            maxLines: 3,
-            decoration: const InputDecoration(
-                labelText: 'Caption', border: OutlineInputBorder())),
-        const SizedBox(height: 16),
-        SizedBox(
-          width: double.infinity,
-          height: 48,
-          child: FilledButton(
-            onPressed: _busy ? null : _post,
-            child: _busy
-                ? const SizedBox(
-                    height: 20,
-                    width: 20,
-                    child: CircularProgressIndicator(strokeWidth: 2))
-                : const Text('Post'),
+        ]),
+      ),
+    );
+  }
+}
+
+// ---------------- POST GRID (profile + explore) ----------------
+class PostGrid extends StatelessWidget {
+  final List<DocumentSnapshot> docs;
+  final bool shrink;
+  const PostGrid({super.key, required this.docs, this.shrink = false});
+
+  @override
+  Widget build(BuildContext context) {
+    return GridView.builder(
+      shrinkWrap: shrink,
+      physics: shrink ? const NeverScrollableScrollPhysics() : null,
+      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: 3, mainAxisSpacing: 2, crossAxisSpacing: 2),
+      itemCount: docs.length,
+      itemBuilder: (c, i) {
+        final d = docs[i].data() as Map<String, dynamic>? ?? {};
+        final video = d['type'] == 'video';
+        return GestureDetector(
+          onTap: () => Navigator.push(
+              context,
+              MaterialPageRoute(
+                  builder: (_) => PostViewPage(ref: docs[i].reference))),
+          child: Stack(fit: StackFit.expand, children: [
+            Image.network(thumbUrl(d),
+                fit: BoxFit.cover,
+                errorBuilder: (c, e, s) => Container(
+                    color: kSurface,
+                    child: Icon(video ? Icons.videocam : Icons.broken_image,
+                        color: kMuted))),
+            if (video)
+              const Positioned(
+                  top: 6,
+                  right: 6,
+                  child: Icon(Icons.videocam, size: 18, color: Colors.white)),
+          ]),
+        );
+      },
+    );
+  }
+}
+
+// ---------------- SEARCH ----------------
+class SearchPage extends StatefulWidget {
+  const SearchPage({super.key});
+  @override
+  State<SearchPage> createState() => _SearchPageState();
+}
+
+class _SearchPageState extends State<SearchPage> {
+  String _q = '';
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+        child: TextField(
+          onChanged: (v) => setState(() => _q = v.trim().toLowerCase()),
+          decoration: InputDecoration(
+            hintText: 'Search',
+            prefixIcon: const Icon(Icons.search),
+            filled: true,
+            fillColor: kSurface,
+            isDense: true,
+            contentPadding: const EdgeInsets.symmetric(vertical: 12),
+            border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: BorderSide.none),
           ),
         ),
+      ),
+      Expanded(
+        child: _q.isEmpty
+            ? StreamBuilder<QuerySnapshot>(
+                stream: _db
+                    .collection('posts')
+                    .orderBy('createdAt', descending: true)
+                    .snapshots(),
+                builder: (c, s) {
+                  if (!s.hasData) {
+                    return const Center(child: CircularProgressIndicator());
+                  }
+                  if (s.data!.docs.isEmpty) {
+                    return const Center(child: Text('Nothing to explore yet'));
+                  }
+                  return PostGrid(docs: s.data!.docs);
+                },
+              )
+            : _UserList(query: _q, chat: false),
+      ),
+    ]);
+  }
+}
+
+class _UserList extends StatelessWidget {
+  final String query;
+  final bool chat;
+  const _UserList({required this.query, required this.chat});
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<QuerySnapshot>(
+      stream: _db.collection('users').snapshots(),
+      builder: (c, s) {
+        if (s.hasError) return Center(child: Text('Error: ${s.error}'));
+        if (!s.hasData) return const Center(child: CircularProgressIndicator());
+        final list = s.data!.docs.where((x) {
+          if (x.id == _myUid) return false;
+          final n = ((x.data() as Map<String, dynamic>)['username'] ?? '')
+              .toString()
+              .toLowerCase();
+          return n.contains(query);
+        }).toList();
+        if (list.isEmpty) return const Center(child: Text('No users found'));
+        return ListView.builder(
+          itemCount: list.length,
+          itemBuilder: (c, i) {
+            final x = list[i];
+            final name =
+                ((x.data() as Map<String, dynamic>)['username'] ?? 'user')
+                    .toString();
+            return ListTile(
+              leading: UserAvatar(uid: x.id, radius: 22),
+              title: Text(name,
+                  style: const TextStyle(fontWeight: FontWeight.w600)),
+              trailing: chat ? null : FollowButton(target: x.id, width: 110),
+              onTap: () {
+                if (chat) {
+                  Navigator.pushReplacement(
+                      context,
+                      MaterialPageRoute(
+                          builder: (_) =>
+                              ChatPage(otherUid: x.id, otherName: name)));
+                } else {
+                  openProfile(context, x.id);
+                }
+              },
+            );
+          },
+        );
+      },
+    );
+  }
+}
+
+// Used for "New message" (chat: true) and "Discover people" (chat: false)
+class UsersPage extends StatefulWidget {
+  final bool chat;
+  const UsersPage({super.key, this.chat = true});
+  @override
+  State<UsersPage> createState() => _UsersPageState();
+}
+
+class _UsersPageState extends State<UsersPage> {
+  String _q = '';
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text(widget.chat ? 'New message' : 'Discover people')),
+      body: Column(children: [
+        Padding(
+          padding: const EdgeInsets.all(12),
+          child: TextField(
+            onChanged: (v) => setState(() => _q = v.trim().toLowerCase()),
+            decoration: InputDecoration(
+              hintText: 'Search username',
+              prefixIcon: const Icon(Icons.search),
+              filled: true,
+              fillColor: kSurface,
+              isDense: true,
+              contentPadding: const EdgeInsets.symmetric(vertical: 12),
+              border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  borderSide: BorderSide.none),
+            ),
+          ),
+        ),
+        Expanded(child: _UserList(query: _q, chat: widget.chat)),
+      ]),
+    );
+  }
+}
+
+// ---------------- PROFILE ----------------
+class ProfilePage extends StatelessWidget {
+  const ProfilePage({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(children: [
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+        child: Row(children: [
+          IconButton(
+              icon: const Icon(Icons.add, size: 32),
+              onPressed: () => Navigator.push(context,
+                  MaterialPageRoute(builder: (_) => const UploadPage()))),
+          Expanded(
+            child: StreamBuilder<DocumentSnapshot>(
+              stream: _db.collection('users').doc(_myUid).snapshots(),
+              builder: (c, s) {
+                final m = s.data?.data() as Map<String, dynamic>?;
+                return Center(
+                  child: Text((m?['username'] ?? '').toString(),
+                      style: const TextStyle(
+                          fontSize: 22, fontWeight: FontWeight.w700)),
+                );
+              },
+            ),
+          ),
+          IconButton(
+            icon: const Icon(Icons.menu, size: 30),
+            onPressed: () => showModalBottomSheet(
+              context: context,
+              builder: (_) => SafeArea(
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  ListTile(
+                    leading: const Icon(Icons.logout),
+                    title: const Text('Log out'),
+                    onTap: () {
+                      Navigator.pop(context);
+                      FirebaseAuth.instance.signOut();
+                    },
+                  ),
+                ]),
+              ),
+            ),
+          ),
+        ]),
+      ),
+      Expanded(child: ProfileView(uid: _myUid)),
+    ]);
+  }
+}
+
+class UserProfilePage extends StatelessWidget {
+  final String uid;
+  const UserProfilePage({super.key, required this.uid});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: StreamBuilder<DocumentSnapshot>(
+          stream: _db.collection('users').doc(uid).snapshots(),
+          builder: (c, s) {
+            final m = s.data?.data() as Map<String, dynamic>?;
+            return Text((m?['username'] ?? '').toString(),
+                style: const TextStyle(fontWeight: FontWeight.w700));
+          },
+        ),
+      ),
+      body: ProfileView(uid: uid),
+    );
+  }
+}
+
+class ProfileView extends StatefulWidget {
+  final String uid;
+  const ProfileView({super.key, required this.uid});
+  @override
+  State<ProfileView> createState() => _ProfileViewState();
+}
+
+class _ProfileViewState extends State<ProfileView> {
+  int _tab = 0;
+  bool _busy = false;
+
+  bool get _isMe => widget.uid == _myUid;
+
+  Future<void> _changePfp() async {
+    setState(() => _busy = true);
+    try {
+      await pickAndUploadPfp(context);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  void _edit() => Navigator.push(
+      context, MaterialPageRoute(builder: (_) => const EditProfilePage()));
+
+  @override
+  Widget build(BuildContext context) {
+    final uid = widget.uid;
+    final userRef = _db.collection('users').doc(uid);
+    return StreamBuilder<DocumentSnapshot>(
+      stream: userRef.snapshots(),
+      builder: (c, us) {
+        final m = us.data?.data() as Map<String, dynamic>?;
+        final name = (m?['name'] ?? '').toString();
+        final bio = (m?['bio'] ?? '').toString();
+        final username = (m?['username'] ?? '').toString();
+        return StreamBuilder<QuerySnapshot>(
+          stream: _db.collection('posts').where('uid', isEqualTo: uid).snapshots(),
+          builder: (c, ps) {
+            final posts =
+                _newestFirst(ps.data?.docs ?? const <QueryDocumentSnapshot>[]);
+            return ListView(children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                child: Row(children: [
+                  GestureDetector(
+                    onTap: _isMe && !_busy ? _changePfp : null,
+                    child: Stack(alignment: Alignment.bottomRight, children: [
+                      _busy
+                          ? const CircleAvatar(
+                              radius: 42,
+                              backgroundColor: kSurface,
+                              child: CircularProgressIndicator(strokeWidth: 2))
+                          : UserAvatar(uid: uid, radius: 42),
+                      if (_isMe)
+                        const CircleAvatar(
+                          radius: 13,
+                          backgroundColor: kBg,
+                          child: CircleAvatar(
+                              radius: 11,
+                              backgroundColor: Colors.white,
+                              child:
+                                  Icon(Icons.add, size: 16, color: Colors.black)),
+                        ),
+                    ]),
+                  ),
+                  const SizedBox(width: 20),
+                  Expanded(
+                    child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceAround,
+                        children: [
+                          _Stat(posts.length, posts.length == 1 ? 'post' : 'posts'),
+                          _CountStat(
+                              stream: userRef.collection('followers').snapshots(),
+                              single: 'follower',
+                              plural: 'followers'),
+                          _CountStat(
+                              stream: userRef.collection('following').snapshots(),
+                              single: 'following',
+                              plural: 'following'),
+                        ]),
+                  ),
+                ]),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  if (name.isNotEmpty)
+                    Text(name,
+                        style: const TextStyle(
+                            fontWeight: FontWeight.w700, fontSize: 15)),
+                  if (bio.isNotEmpty) Text(bio),
+                  if (_isMe && name.isEmpty && bio.isEmpty)
+                    GestureDetector(
+                      onTap: _edit,
+                      child: const Text('Add your name and bio',
+                          style: TextStyle(
+                              color: kAccentLight,
+                              fontSize: 16,
+                              fontWeight: FontWeight.w500)),
+                    ),
+                ]),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+                child: _isMe
+                    ? Row(children: [
+                        Expanded(child: _GreyBtn('Edit profile', _edit)),
+                        const SizedBox(width: 8),
+                        Expanded(
+                            child: _GreyBtn('Share profile', () {
+                          Clipboard.setData(ClipboardData(text: 'dilgram: @$username'));
+                          _toast(context, 'Profile link copied');
+                        })),
+                        const SizedBox(width: 8),
+                        SizedBox(
+                          width: 44,
+                          height: 34,
+                          child: FilledButton(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: kSurface,
+                              foregroundColor: Colors.white,
+                              padding: EdgeInsets.zero,
+                              shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(10)),
+                            ),
+                            onPressed: () => Navigator.push(
+                                context,
+                                MaterialPageRoute(
+                                    builder: (_) => const UsersPage(chat: false))),
+                            child: const Icon(Icons.person_add_alt_1, size: 20),
+                          ),
+                        ),
+                      ])
+                    : Row(children: [
+                        Expanded(
+                            child: FollowButton(
+                                target: uid, width: double.infinity)),
+                        const SizedBox(width: 8),
+                        Expanded(
+                            child: _GreyBtn(
+                                'Message',
+                                () => Navigator.push(
+                                    context,
+                                    MaterialPageRoute(
+                                        builder: (_) => ChatPage(
+                                            otherUid: uid,
+                                            otherName: username))))),
+                      ]),
+              ),
+              if (_isMe) const SuggestedRow(),
+              Row(children: [
+                Expanded(child: _tabBtn(0, Icons.grid_on)),
+                Expanded(child: _tabBtn(1, Icons.person_pin_outlined)),
+              ]),
+              const Divider(height: 1, color: kLine),
+              if (_tab == 1)
+                const Padding(
+                    padding: EdgeInsets.all(48),
+                    child: Center(child: Text('No tagged posts')))
+              else if (posts.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 48, horizontal: 24),
+                  child: Column(children: [
+                    Text(_isMe ? 'Create your first post' : 'No posts yet',
+                        style: const TextStyle(
+                            fontSize: 24, fontWeight: FontWeight.w700)),
+                    if (_isMe) ...[
+                      const SizedBox(height: 8),
+                      const Text('Give this space some love.',
+                          style: TextStyle(fontSize: 16)),
+                      const SizedBox(height: 20),
+                      FilledButton(
+                        style: FilledButton.styleFrom(
+                            backgroundColor: kAccent,
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 36, vertical: 14)),
+                        onPressed: () => Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                                builder: (_) => const UploadPage())),
+                        child: const Text('Create'),
+                      ),
+                    ],
+                  ]),
+                )
+              else
+                PostGrid(docs: posts, shrink: true),
+            ]);
+          },
+        );
+      },
+    );
+  }
+
+  Widget _tabBtn(int i, IconData icon) {
+    final sel = _tab == i;
+    return InkWell(
+      onTap: () => setState(() => _tab = i),
+      child: Container(
+        height: 46,
+        decoration: BoxDecoration(
+            border: Border(
+                bottom: BorderSide(
+                    color: sel ? Colors.white : Colors.transparent, width: 1.5))),
+        child: Icon(icon, color: sel ? Colors.white : kMuted),
+      ),
+    );
+  }
+}
+
+class SuggestedRow extends StatelessWidget {
+  const SuggestedRow({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<QuerySnapshot>(
+      stream: _db.collection('users').doc(_myUid).collection('following').snapshots(),
+      builder: (c, fs) {
+        final following = <String>{...?fs.data?.docs.map((e) => e.id)};
+        if (fs.hasData && following.length >= 5) return const SizedBox();
+        return StreamBuilder<QuerySnapshot>(
+          stream: _db.collection('users').snapshots(),
+          builder: (c, us) {
+            final all = us.data?.docs ?? const <QueryDocumentSnapshot>[];
+            final list = all
+                .where((x) => x.id != _myUid && !following.contains(x.id))
+                .take(10)
+                .toList();
+            if (list.isEmpty) return const SizedBox();
+            return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+                child: Row(children: [
+                  const Expanded(
+                      child: Text('Follow some accounts to get started',
+                          style: TextStyle(
+                              fontSize: 16, fontWeight: FontWeight.w700))),
+                  GestureDetector(
+                    onTap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                            builder: (_) => const UsersPage(chat: false))),
+                    child: const Text('See all',
+                        style: TextStyle(
+                            color: kAccentLight, fontWeight: FontWeight.w600)),
+                  ),
+                ]),
+              ),
+              SizedBox(
+                height: 215,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  itemCount: list.length,
+                  separatorBuilder: (_, __) => const SizedBox(width: 10),
+                  itemBuilder: (c, i) {
+                    final x = list[i];
+                    final uname =
+                        ((x.data() as Map<String, dynamic>)['username'] ?? 'user')
+                            .toString();
+                    return Container(
+                      width: 160,
+                      decoration: BoxDecoration(
+                          color: const Color(0xFF14181F),
+                          border: Border.all(color: kLine),
+                          borderRadius: BorderRadius.circular(16)),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(16),
+                        onTap: () => openProfile(context, x.id),
+                        child: Column(
+                            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                            children: [
+                              UserAvatar(uid: x.id, radius: 38),
+                              Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 8),
+                                child: Text(uname,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        fontWeight: FontWeight.w600)),
+                              ),
+                              Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 12),
+                                child: FollowButton(
+                                    target: x.id, width: double.infinity),
+                              ),
+                            ]),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              const SizedBox(height: 12),
+            ]);
+          },
+        );
+      },
+    );
+  }
+}
+
+class EditProfilePage extends StatefulWidget {
+  const EditProfilePage({super.key});
+  @override
+  State<EditProfilePage> createState() => _EditProfilePageState();
+}
+
+class _EditProfilePageState extends State<EditProfilePage> {
+  final _name = TextEditingController();
+  final _bio = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _db.collection('users').doc(_myUid).get().then((d) {
+      final m = d.data();
+      if (!mounted || m == null) return;
+      _name.text = (m['name'] ?? '').toString();
+      _bio.text = (m['bio'] ?? '').toString();
+    });
+  }
+
+  Future<void> _save() async {
+    await _db.collection('users').doc(_myUid).set(
+        {'name': _name.text.trim(), 'bio': _bio.text.trim()},
+        SetOptions(merge: true));
+    if (mounted) Navigator.pop(context);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Edit profile'),
+        actions: [
+          TextButton(
+              onPressed: _save,
+              child: const Text('Done',
+                  style: TextStyle(
+                      color: kAccentLight,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 16))),
+        ],
+      ),
+      body: ListView(padding: const EdgeInsets.all(16), children: [
+        Center(
+          child: GestureDetector(
+            onTap: () => pickAndUploadPfp(context),
+            child: Column(children: [
+              UserAvatar(uid: _myUid, radius: 48),
+              const SizedBox(height: 10),
+              const Text('Change profile photo',
+                  style: TextStyle(
+                      color: kAccentLight, fontWeight: FontWeight.w600)),
+            ]),
+          ),
+        ),
+        const SizedBox(height: 24),
+        TextField(
+            controller: _name,
+            decoration: const InputDecoration(
+                labelText: 'Name', border: OutlineInputBorder())),
+        const SizedBox(height: 14),
+        TextField(
+            controller: _bio,
+            maxLines: 3,
+            decoration: const InputDecoration(
+                labelText: 'Bio', border: OutlineInputBorder())),
       ]),
     );
   }
@@ -576,16 +1705,7 @@ class MessagesPage extends StatelessWidget {
       builder: (c, s) {
         if (s.hasError) return Center(child: Text('Error: ${s.error}'));
         if (!s.hasData) return const Center(child: CircularProgressIndicator());
-        final docs = s.data!.docs.toList();
-        // newest chat first (sorted here so no Firestore index is needed)
-        docs.sort((a, b) {
-          final ta = (a.data() as Map<String, dynamic>)['lastTime'] as Timestamp?;
-          final tb = (b.data() as Map<String, dynamic>)['lastTime'] as Timestamp?;
-          if (ta == null && tb == null) return 0;
-          if (ta == null) return -1;
-          if (tb == null) return 1;
-          return tb.compareTo(ta);
-        });
+        final docs = _newestFirst(s.data!.docs, 'lastTime');
         if (docs.isEmpty) {
           return const Center(
               child: Text('No messages yet\nTap the pencil to start a chat',
@@ -616,83 +1736,18 @@ class _ChatTile extends StatelessWidget {
         final m = s.data?.data() as Map<String, dynamic>?;
         final name = (m?['username'] ?? 'user').toString();
         return ListTile(
-          leading: UserAvatar(uid: otherUid, radius: 24),
+          leading: UserAvatar(uid: otherUid, radius: 26),
           title: Text(name, style: const TextStyle(fontWeight: FontWeight.w600)),
           subtitle: Text((d['lastMessage'] ?? '').toString(),
-              maxLines: 1, overflow: TextOverflow.ellipsis),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: kMuted)),
           onTap: () => Navigator.push(
               context,
               MaterialPageRoute(
                   builder: (_) => ChatPage(otherUid: otherUid, otherName: name))),
         );
       },
-    );
-  }
-}
-
-// ---------------- PICK A USER TO CHAT ----------------
-class UsersPage extends StatefulWidget {
-  const UsersPage({super.key});
-  @override
-  State<UsersPage> createState() => _UsersPageState();
-}
-
-class _UsersPageState extends State<UsersPage> {
-  String _q = '';
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('New message')),
-      body: Column(children: [
-        Padding(
-          padding: const EdgeInsets.all(12),
-          child: TextField(
-            onChanged: (v) => setState(() => _q = v.trim().toLowerCase()),
-            decoration: const InputDecoration(
-                hintText: 'Search username',
-                prefixIcon: Icon(Icons.search),
-                border: OutlineInputBorder()),
-          ),
-        ),
-        Expanded(
-          child: StreamBuilder<QuerySnapshot>(
-            stream: _db.collection('users').snapshots(),
-            builder: (c, s) {
-              if (s.hasError) return Center(child: Text('Error: ${s.error}'));
-              if (!s.hasData) {
-                return const Center(child: CircularProgressIndicator());
-              }
-              final list = s.data!.docs.where((x) {
-                if (x.id == _myUid) return false;
-                final n = ((x.data() as Map<String, dynamic>)['username'] ?? '')
-                    .toString()
-                    .toLowerCase();
-                return n.contains(_q);
-              }).toList();
-              if (list.isEmpty) return const Center(child: Text('No users found'));
-              return ListView.builder(
-                itemCount: list.length,
-                itemBuilder: (c, i) {
-                  final x = list[i];
-                  final name =
-                      ((x.data() as Map<String, dynamic>)['username'] ?? 'user')
-                          .toString();
-                  return ListTile(
-                    leading: UserAvatar(uid: x.id, radius: 22),
-                    title: Text(name),
-                    onTap: () => Navigator.pushReplacement(
-                        context,
-                        MaterialPageRoute(
-                            builder: (_) =>
-                                ChatPage(otherUid: x.id, otherName: name))),
-                  );
-                },
-              );
-            },
-          ),
-        ),
-      ]),
     );
   }
 }
@@ -775,18 +1830,20 @@ class _ChatPageState extends State<ChatPage> {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
         titleSpacing: 0,
-        title: Row(children: [
-          UserAvatar(uid: widget.otherUid, radius: 18),
-          const SizedBox(width: 10),
-          Expanded(
-              child: Text(widget.otherName,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontWeight: FontWeight.w600))),
-        ]),
+        title: InkWell(
+          onTap: () => openProfile(context, widget.otherUid),
+          child: Row(children: [
+            UserAvatar(uid: widget.otherUid, radius: 18),
+            const SizedBox(width: 10),
+            Expanded(
+                child: Text(widget.otherName,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.w600))),
+          ]),
+        ),
         actions: [
           IconButton(
               icon: const Icon(Icons.call), onPressed: () => _call('Voice call')),
@@ -832,7 +1889,7 @@ class _ChatPageState extends State<ChatPage> {
                       constraints: BoxConstraints(
                           maxWidth: MediaQuery.of(context).size.width * 0.72),
                       decoration: BoxDecoration(
-                        color: mine ? cs.primary : Colors.grey.shade300,
+                        color: mine ? kAccent : kSurface,
                         borderRadius: BorderRadius.circular(18),
                       ),
                       child: img.isNotEmpty
@@ -849,8 +1906,7 @@ class _ChatPageState extends State<ChatPage> {
                                                   CircularProgressIndicator()))),
                             )
                           : Text((m['text'] ?? '').toString(),
-                              style: TextStyle(
-                                  color: mine ? cs.onPrimary : Colors.black87)),
+                              style: const TextStyle(color: Colors.white)),
                     ),
                   );
                 },
@@ -880,91 +1936,23 @@ class _ChatPageState extends State<ChatPage> {
                   decoration: InputDecoration(
                     hintText: 'Message...',
                     isDense: true,
+                    filled: true,
+                    fillColor: kSurface,
                     contentPadding: const EdgeInsets.symmetric(
                         horizontal: 16, vertical: 12),
                     border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(24)),
+                        borderRadius: BorderRadius.circular(24),
+                        borderSide: BorderSide.none),
                   ),
                 ),
               ),
               IconButton(
-                  icon: Icon(Icons.send, color: cs.primary),
+                  icon: const Icon(Icons.send, color: kAccentLight),
                   onPressed: _sendText),
             ]),
           ),
         ),
       ]),
-    );
-  }
-}
-
-// ---------------- PROFILE ----------------
-class ProfilePage extends StatefulWidget {
-  const ProfilePage({super.key});
-  @override
-  State<ProfilePage> createState() => _ProfilePageState();
-}
-
-class _ProfilePageState extends State<ProfilePage> {
-  bool _busy = false;
-
-  Future<void> _changePfp() async {
-    final f = await ImagePicker()
-        .pickImage(source: ImageSource.gallery, imageQuality: 80, maxWidth: 800);
-    if (f == null) return;
-    setState(() => _busy = true);
-    try {
-      final url = await uploadMedia(f);
-      await _db
-          .collection('users')
-          .doc(_myUid)
-          .set({'photoUrl': url}, SetOptions(merge: true));
-      if (mounted) _toast(context, 'Profile picture updated');
-    } catch (e) {
-      if (mounted) _toast(context, 'Error: $e');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final u = FirebaseAuth.instance.currentUser!;
-    return StreamBuilder<DocumentSnapshot>(
-      stream: _db.collection('users').doc(u.uid).snapshots(),
-      builder: (c, s) {
-        final m = s.data?.data() as Map<String, dynamic>?;
-        final name = (m?['username'] ?? '').toString();
-        return Center(
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
-            GestureDetector(
-              onTap: _busy ? null : _changePfp,
-              child: Stack(alignment: Alignment.bottomRight, children: [
-                _busy
-                    ? const CircleAvatar(
-                        radius: 50, child: CircularProgressIndicator())
-                    : UserAvatar(uid: u.uid, radius: 50),
-                CircleAvatar(
-                  radius: 16,
-                  backgroundColor: Theme.of(context).colorScheme.primary,
-                  child: const Icon(Icons.camera_alt,
-                      size: 16, color: Colors.white),
-                ),
-              ]),
-            ),
-            const SizedBox(height: 12),
-            Text(name,
-                style:
-                    const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
-            Text(u.email ?? ''),
-            const SizedBox(height: 24),
-            FilledButton.tonal(
-              onPressed: () => FirebaseAuth.instance.signOut(),
-              child: const Text('Log out'),
-            ),
-          ]),
-        );
-      },
     );
   }
 }
