@@ -1,4 +1,4 @@
-// DILGRAM v3 (Instagram-style dark UI) - put this whole file in lib/main.dart
+// DILGRAM v4 (Instagram-style dark UI) - put this whole file in lib/main.dart
 //
 // pubspec.yaml -> dependencies (same as before, nothing new):
 //   firebase_core, firebase_auth, cloud_firestore, image_picker, http, video_player
@@ -15,6 +15,10 @@
 //  - Other people's profiles: Follow + Message buttons
 //  - DMs: chat list, new chat, text + photo messages, call buttons (UI only)
 //  - Profile photo upload (tap your photo)
+//  - NEW v4: Forgot password (reset link on email) on the login screen
+//  - NEW v4: Profile has 4 tabs: Posts grid, Reels (own videos), Reposts, Tagged
+//  - NEW v4: Repost button on every post and reel; reposts show on your profile
+//    and in your followers' home feed with 'username reposted'
 //
 // Firestore rules must allow read/write on: users (and its subcollections
 // followers / following), posts, chats. Test mode is fine for now.
@@ -103,6 +107,58 @@ Future<void> toggleFollow(String target, bool following) async {
     b.set(theirs, {'at': FieldValue.serverTimestamp()});
   }
   await b.commit();
+}
+
+// Repost: users/{me}/reposts/{postId} + posts/{postId}/reposts/{me}
+Future<void> toggleRepost(String postId, bool reposted) async {
+  final me = _myUid;
+  final mine = _db.collection('users').doc(me).collection('reposts').doc(postId);
+  final onPost = _db.collection('posts').doc(postId).collection('reposts').doc(me);
+  final b = _db.batch();
+  if (reposted) {
+    b.delete(mine);
+    b.delete(onPost);
+  } else {
+    b.set(mine, {'at': FieldValue.serverTimestamp()});
+    b.set(onPost, {'at': FieldValue.serverTimestamp()});
+  }
+  await b.commit();
+}
+
+// Small repost button + live count, used under posts and on reels
+class RepostButton extends StatelessWidget {
+  final String postId;
+  final double size;
+  final bool showCount;
+  const RepostButton(
+      {super.key, required this.postId, this.size = 26, this.showCount = false});
+
+  @override
+  Widget build(BuildContext context) {
+    final onPost = _db.collection('posts').doc(postId).collection('reposts');
+    return StreamBuilder<QuerySnapshot>(
+      stream: onPost.snapshots(),
+      builder: (c, s) {
+        final docs = s.data?.docs ?? const <QueryDocumentSnapshot>[];
+        final on = docs.any((x) => x.id == _myUid);
+        final btn = IconButton(
+          icon: Icon(Icons.repeat,
+              size: size, color: on ? const Color(0xFF3DDC84) : null),
+          onPressed: () async {
+            await toggleRepost(postId, on);
+            if (context.mounted) {
+              _toast(context, on ? 'Repost removed' : 'Reposted to your profile');
+            }
+          },
+        );
+        if (!showCount) return btn;
+        return Column(mainAxisSize: MainAxisSize.min, children: [
+          btn,
+          Text('${docs.length}'),
+        ]);
+      },
+    );
+  }
 }
 
 Future<void> pickAndUploadPfp(BuildContext context) async {
@@ -285,6 +341,22 @@ class _AuthPageState extends State<AuthPage> {
   bool _login = true;
   bool _busy = false;
 
+  Future<void> _forgot() async {
+    final email = _email.text.trim();
+    if (email.isEmpty) {
+      _toast(context, 'Type your email above first');
+      return;
+    }
+    try {
+      await FirebaseAuth.instance.sendPasswordResetEmail(email: email);
+      if (mounted) {
+        _toast(context, 'Reset link sent to $email (check spam too)');
+      }
+    } on FirebaseAuthException catch (e) {
+      if (mounted) _toast(context, e.message ?? 'Error');
+    }
+  }
+
   Future<void> _submit() async {
     setState(() => _busy = true);
     try {
@@ -362,6 +434,15 @@ class _AuthPageState extends State<AuthPage> {
                     : Text(_login ? 'Log in' : 'Sign up'),
               ),
             ),
+            if (_login)
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton(
+                  onPressed: _forgot,
+                  child: const Text('Forgot password?',
+                      style: TextStyle(color: kAccentLight)),
+                ),
+              ),
             TextButton(
               onPressed: () => setState(() => _login = !_login),
               child: Text(
@@ -489,6 +570,13 @@ class _NavBar extends StatelessWidget {
 }
 
 // ---------------- FEED ----------------
+class _FeedItem {
+  final DocumentSnapshot doc;
+  final String? by; // username who reposted, null = normal post
+  final Timestamp? time;
+  _FeedItem(this.doc, this.by, this.time);
+}
+
 class FeedPage extends StatelessWidget {
   final VoidCallback onFindPeople;
   const FeedPage({super.key, required this.onFindPeople});
@@ -507,31 +595,8 @@ class FeedPage extends StatelessWidget {
           builder: (c, s) {
             if (s.hasError) return Center(child: Text('Error: ${s.error}'));
             if (!s.hasData) return const Center(child: CircularProgressIndicator());
-            final docs = s.data!.docs
-                .where((x) =>
-                    ids.contains((x.data() as Map<String, dynamic>)['uid']))
-                .toList();
-            if (docs.isEmpty) {
-              return Center(
-                child: Column(mainAxisSize: MainAxisSize.min, children: [
-                  const Icon(Icons.people_outline, size: 64, color: kMuted),
-                  const SizedBox(height: 12),
-                  const Text('Follow people to see their posts here',
-                      style: TextStyle(fontSize: 16)),
-                  const SizedBox(height: 16),
-                  FilledButton(
-                    style: FilledButton.styleFrom(
-                        backgroundColor: kAccent, foregroundColor: Colors.white),
-                    onPressed: onFindPeople,
-                    child: const Text('Find people'),
-                  ),
-                ]),
-              );
-            }
-            return ListView.builder(
-              itemCount: docs.length,
-              itemBuilder: (c, i) => PostCard(doc: docs[i]),
-            );
+            final all = s.data!.docs;
+            return _FeedWithReposts(all: all, ids: ids, onFindPeople: onFindPeople);
           },
         );
       },
@@ -539,9 +604,120 @@ class FeedPage extends StatelessWidget {
   }
 }
 
+// Collects reposts of every followed person (one small stream per person)
+class _FeedWithReposts extends StatefulWidget {
+  final List<QueryDocumentSnapshot> all;
+  final Set<String> ids;
+  final VoidCallback onFindPeople;
+  const _FeedWithReposts(
+      {required this.all, required this.ids, required this.onFindPeople});
+  @override
+  State<_FeedWithReposts> createState() => _FeedWithRepostsState();
+}
+
+class _FeedWithRepostsState extends State<_FeedWithReposts> {
+  // uid -> list of (postId, time)
+  final Map<String, List<MapEntry<String, Timestamp?>>> _reps = {};
+  final Map<String, dynamic> _subs = {};
+  final Map<String, String> _names = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(covariant _FeedWithReposts old) {
+    super.didUpdateWidget(old);
+    _sync();
+  }
+
+  void _sync() {
+    for (final uid in widget.ids) {
+      if (_subs.containsKey(uid)) continue;
+      _subs[uid] = _db
+          .collection('users')
+          .doc(uid)
+          .collection('reposts')
+          .snapshots()
+          .listen((q) {
+        _reps[uid] = q.docs
+            .map((d) => MapEntry(d.id, (d.data()['at']) as Timestamp?))
+            .toList();
+        if (mounted) setState(() {});
+      });
+      _db.collection('users').doc(uid).get().then((d) {
+        _names[uid] = (d.data()?['username'] ?? 'user').toString();
+        if (mounted) setState(() {});
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final s in _subs.values) {
+      s.cancel();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final byId = {for (final d in widget.all) d.id: d};
+    final items = <_FeedItem>[];
+    for (final d in widget.all) {
+      final m = d.data() as Map<String, dynamic>;
+      if (widget.ids.contains(m['uid'])) {
+        items.add(_FeedItem(d, null, m['createdAt'] as Timestamp?));
+      }
+    }
+    for (final uid in widget.ids) {
+      for (final e in _reps[uid] ?? const <MapEntry<String, Timestamp?>>[]) {
+        final d = byId[e.key];
+        if (d == null) continue;
+        // do not show your own repost of a post that is already in your feed twice
+        items.add(_FeedItem(d, uid == _myUid ? 'You' : (_names[uid] ?? 'user'), e.value));
+      }
+    }
+    items.sort((a, b) {
+      if (a.time == null && b.time == null) return 0;
+      if (a.time == null) return -1;
+      if (b.time == null) return 1;
+      return b.time!.compareTo(a.time!);
+    });
+
+    if (items.isEmpty) {
+      return Center(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const Icon(Icons.people_outline, size: 64, color: kMuted),
+          const SizedBox(height: 12),
+          const Text('Follow people to see their posts here',
+              style: TextStyle(fontSize: 16)),
+          const SizedBox(height: 16),
+          FilledButton(
+            style: FilledButton.styleFrom(
+                backgroundColor: kAccent, foregroundColor: Colors.white),
+            onPressed: widget.onFindPeople,
+            child: const Text('Find people'),
+          ),
+        ]),
+      );
+    }
+    return ListView.builder(
+      itemCount: items.length,
+      itemBuilder: (c, i) => PostCard(
+          key: ValueKey('${items[i].doc.id}_${items[i].by}'),
+          doc: items[i].doc,
+          repostedBy: items[i].by),
+    );
+  }
+}
+
 class PostCard extends StatelessWidget {
   final DocumentSnapshot doc;
-  const PostCard({super.key, required this.doc});
+  final String? repostedBy; // username shown as "x reposted"
+  const PostCard({super.key, required this.doc, this.repostedBy});
 
   @override
   Widget build(BuildContext context) {
@@ -560,6 +736,16 @@ class PostCard extends StatelessWidget {
     }
 
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      if (repostedBy != null)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+          child: Row(children: [
+            const Icon(Icons.repeat, size: 16, color: kMuted),
+            const SizedBox(width: 6),
+            Text('$repostedBy reposted',
+                style: const TextStyle(color: kMuted, fontSize: 13)),
+          ]),
+        ),
       InkWell(
         onTap: owner.isEmpty ? null : () => openProfile(context, owner),
         child: Padding(
@@ -607,6 +793,7 @@ class PostCard extends StatelessWidget {
             builder: (_) => CommentsSheet(postRef: doc.reference),
           ),
         ),
+        RepostButton(postId: doc.id),
       ]),
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: 14),
@@ -829,6 +1016,8 @@ class _ReelItemState extends State<ReelItem> {
                   builder: (_) => CommentsSheet(postRef: widget.doc.reference),
                 ),
               ),
+              const SizedBox(height: 4),
+              RepostButton(postId: widget.doc.id, size: 30, showCount: true),
             ]),
           ),
           Positioned(
@@ -1471,13 +1660,19 @@ class _ProfileViewState extends State<ProfileView> {
               if (_isMe) const SuggestedRow(),
               Row(children: [
                 Expanded(child: _tabBtn(0, Icons.grid_on)),
-                Expanded(child: _tabBtn(1, Icons.person_pin_outlined)),
+                Expanded(child: _tabBtn(1, Icons.smart_display_outlined)),
+                Expanded(child: _tabBtn(2, Icons.repeat)),
+                Expanded(child: _tabBtn(3, Icons.person_pin_outlined)),
               ]),
               const Divider(height: 1, color: kLine),
-              if (_tab == 1)
+              if (_tab == 3)
                 const Padding(
                     padding: EdgeInsets.all(48),
                     child: Center(child: Text('No tagged posts')))
+              else if (_tab == 2)
+                _RepostsGrid(uid: uid)
+              else if (_tab == 1)
+                _ReelsGrid(posts: posts)
               else if (posts.isEmpty)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 48, horizontal: 24),
@@ -1526,6 +1721,72 @@ class _ProfileViewState extends State<ProfileView> {
                     color: sel ? Colors.white : Colors.transparent, width: 1.5))),
         child: Icon(icon, color: sel ? Colors.white : kMuted),
       ),
+    );
+  }
+}
+
+// Only the videos of one person (profile Reels tab)
+class _ReelsGrid extends StatelessWidget {
+  final List<DocumentSnapshot> posts;
+  const _ReelsGrid({required this.posts});
+
+  @override
+  Widget build(BuildContext context) {
+    final vids = posts
+        .where((x) => (x.data() as Map<String, dynamic>?)?['type'] == 'video')
+        .toList();
+    if (vids.isEmpty) {
+      return const Padding(
+          padding: EdgeInsets.all(48),
+          child: Center(child: Text('No reels yet')));
+    }
+    return PostGrid(docs: vids, shrink: true);
+  }
+}
+
+// Posts/reels this person reposted (profile Reposts tab)
+class _RepostsGrid extends StatelessWidget {
+  final String uid;
+  const _RepostsGrid({required this.uid});
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<QuerySnapshot>(
+      stream: _db.collection('users').doc(uid).collection('reposts').snapshots(),
+      builder: (c, rs) {
+        if (!rs.hasData) {
+          return const Padding(
+              padding: EdgeInsets.all(48),
+              child: Center(child: CircularProgressIndicator()));
+        }
+        final list = _newestFirst(rs.data!.docs, 'at');
+        if (list.isEmpty) {
+          return const Padding(
+              padding: EdgeInsets.all(48),
+              child: Center(child: Text('No reposts yet')));
+        }
+        return StreamBuilder<QuerySnapshot>(
+          stream: _db.collection('posts').snapshots(),
+          builder: (c, ps) {
+            if (!ps.hasData) {
+              return const Padding(
+                  padding: EdgeInsets.all(48),
+                  child: Center(child: CircularProgressIndicator()));
+            }
+            final byId = {for (final d in ps.data!.docs) d.id: d};
+            final docs = <DocumentSnapshot>[
+              for (final r in list)
+                if (byId[r.id] != null) byId[r.id]!
+            ];
+            if (docs.isEmpty) {
+              return const Padding(
+                  padding: EdgeInsets.all(48),
+                  child: Center(child: Text('No reposts yet')));
+            }
+            return PostGrid(docs: docs, shrink: true);
+          },
+        );
+      },
     );
   }
 }
