@@ -30,28 +30,23 @@ jobs:
       - run: flutter pub get
       - name: Fix plugin compileSdk
         run: |
+          FOUND=0
           for f in $(find $HOME/.pub-cache/hosted -path '*agora_rtc_engine*/android/build.gradle*' -not -path '*/example/*'); do
+            FOUND=1
             echo "=== Before: $f"
             grep -n -i "compileSdk" "$f" || echo "no compileSdk line found"
-            sed -i -E 's/compileSdk(Version)?[[:space:]]*(=)?[[:space:]]*[0-9]+/compileSdk = 35/' "$f"
+            sed -i -E 's/compileSdk(Version)?[ =]+[0-9]+/compileSdk 35/' "$f"
+            sed -i -E 's/compileSdkVersion[ =]+[0-9]+/compileSdkVersion 35/' "$f"
             if ! grep -q "compileSdk" "$f"; then
-              sed -i -E '0,/android[[:space:]]*\{/s//android {\n    compileSdk = 35/' "$f"
+              case "$f" in
+                *.kts) sed -i '0,/android[ ]*{/s//android {\n    compileSdk = 35/' "$f" ;;
+                *)     sed -i '0,/android[ ]*{/s//android {\n    compileSdkVersion 35/' "$f" ;;
+              esac
             fi
             echo "=== After: $f"
-            grep -n -i "compileSdk" "$f" || echo "STILL no compileSdk line"
+            grep -n -i "compileSdk" "$f" || true
           done
-      - name: Force compileSdk for all library modules
-        run: |
-          cat >> android/build.gradle.kts <<'EOF'
-
-          subprojects {
-              afterEvaluate {
-                  extensions.findByName("android")?.let { ext ->
-                      (ext as com.android.build.gradle.BaseExtension).compileSdkVersion(35)
-                  }
-              }
-          }
-          EOF
+          if [ "$FOUND" = "0" ]; then echo "agora gradle file not found"; exit 1; fi
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:
