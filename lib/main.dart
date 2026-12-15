@@ -32,6 +32,8 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:http/http.dart' as http;
 import 'package:video_player/video_player.dart';
+import 'calls.dart';
+import 'extras.dart';
 
 const cloudName = 'w02rz1p9';
 const uploadPreset = 'Dilgram';
@@ -322,7 +324,9 @@ class DilgramApp extends StatelessWidget {
         ),
         home: StreamBuilder<User?>(
           stream: FirebaseAuth.instance.authStateChanges(),
-          builder: (c, s) => s.hasData ? const HomePage() : const AuthPage(),
+          builder: (c, s) => s.hasData
+              ? const IncomingCallWrapper(child: HomePage())
+              : const AuthPage(),
         ),
       );
 }
@@ -478,8 +482,40 @@ class _HomePageState extends State<HomePage> {
           actions: [
             IconButton(
                 icon: const Icon(Icons.add_box_outlined, size: 28),
-                onPressed: () => Navigator.push(context,
-                    MaterialPageRoute(builder: (_) => const UploadPage()))),
+                onPressed: () => showModalBottomSheet(
+                      context: context,
+                      builder: (_) => SafeArea(
+                        child: Column(mainAxisSize: MainAxisSize.min, children: [
+                          ListTile(
+                            leading: const Icon(Icons.grid_on),
+                            title: const Text('Post'),
+                            onTap: () {
+                              Navigator.pop(context);
+                              Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                      builder: (_) => const UploadPage()));
+                            },
+                          ),
+                          ListTile(
+                            leading: const Icon(Icons.add_circle_outline),
+                            title: const Text('Story'),
+                            onTap: () {
+                              Navigator.pop(context);
+                              postStory(context, video: false);
+                            },
+                          ),
+                          ListTile(
+                            leading: const Icon(Icons.videocam_outlined),
+                            title: const Text('Video story'),
+                            onTap: () {
+                              Navigator.pop(context);
+                              postStory(context, video: true);
+                            },
+                          ),
+                        ]),
+                      ),
+                    )),
           ],
         );
       case 1:
@@ -596,7 +632,12 @@ class FeedPage extends StatelessWidget {
             if (s.hasError) return Center(child: Text('Error: ${s.error}'));
             if (!s.hasData) return const Center(child: CircularProgressIndicator());
             final all = s.data!.docs;
-            return _FeedWithReposts(all: all, ids: ids, onFindPeople: onFindPeople);
+            return Column(children: [
+              const StoriesBar(),
+              Expanded(
+                  child: _FeedWithReposts(
+                      all: all, ids: ids, onFindPeople: onFindPeople)),
+            ]);
           },
         );
       },
@@ -2033,6 +2074,22 @@ class _ChatPageState extends State<ChatPage> {
 
   DocumentReference get _chatRef => _db.collection('chats').doc(_chatId);
 
+  Future<void> _sendVoice(String url, int secs) async {
+    await _chatRef.set({
+      'users': [_myUid, widget.otherUid],
+      'lastMessage': 'Voice message',
+      'lastTime': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
+    await _chatRef.collection('messages').add({
+      'from': _myUid,
+      'text': '',
+      'image': '',
+      'audio': url,
+      'audioSecs': secs,
+      'createdAt': FieldValue.serverTimestamp(),
+    });
+  }
+
   Future<void> _send({String? text, String? image}) async {
     final last = image != null ? 'Photo' : text!;
     await _chatRef.set({
@@ -2073,21 +2130,10 @@ class _ChatPageState extends State<ChatPage> {
     }
   }
 
-  void _call(String kind) {
-    showDialog(
-      context: context,
-      builder: (_) => AlertDialog(
-        title: Text('$kind with ${widget.otherName}'),
-        content: const Text(
-            'Calling needs a calling service like Agora or ZegoCloud. '
-            'The button is ready, the real call gets connected next.'),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context), child: const Text('OK'))
-        ],
-      ),
-    );
-  }
+  void _call(String kind) => startCall(context,
+      otherUid: widget.otherUid,
+      otherName: widget.otherName,
+      video: kind == 'Video call');
 
   @override
   Widget build(BuildContext context) {
@@ -2137,6 +2183,7 @@ class _ChatPageState extends State<ChatPage> {
                   final m = docs[i].data() as Map<String, dynamic>;
                   final mine = m['from'] == _myUid;
                   final img = (m['image'] ?? '').toString();
+                  final audio = (m['audio'] ?? '').toString();
                   return Align(
                     alignment:
                         mine ? Alignment.centerRight : Alignment.centerLeft,
@@ -2153,7 +2200,12 @@ class _ChatPageState extends State<ChatPage> {
                         color: mine ? kAccent : kSurface,
                         borderRadius: BorderRadius.circular(18),
                       ),
-                      child: img.isNotEmpty
+                      child: audio.isNotEmpty
+                          ? VoiceBubble(
+                              key: ValueKey(docs[i].id),
+                              url: audio,
+                              seconds: (m['audioSecs'] ?? 0) as int)
+                          : img.isNotEmpty
                           ? ClipRRect(
                               borderRadius: BorderRadius.circular(14),
                               child: Image.network(img,
@@ -2207,6 +2259,7 @@ class _ChatPageState extends State<ChatPage> {
                   ),
                 ),
               ),
+              VoiceRecordButton(onSend: _sendVoice),
               IconButton(
                   icon: const Icon(Icons.send, color: kAccentLight),
                   onPressed: _sendText),
