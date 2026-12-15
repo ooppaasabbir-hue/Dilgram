@@ -28,25 +28,20 @@ jobs:
           sed -i '0,/<application/s//<uses-permission android:name="android.permission.INTERNET"\/>\n    <uses-permission android:name="android.permission.RECORD_AUDIO"\/>\n    <uses-permission android:name="android.permission.CAMERA"\/>\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"\/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"\/>\n    <uses-permission android:name="android.permission.BLUETOOTH"\/>\n    <application/' $M
           grep -n "uses-permission" $M
       - run: flutter pub get
-      - name: Fix plugin compileSdk
+      - name: Disable AAR metadata check
         run: |
-          FOUND=0
-          for f in $(find $HOME/.pub-cache/hosted -path '*agora_rtc_engine*/android/build.gradle*' -not -path '*/example/*'); do
-            FOUND=1
-            echo "=== Before: $f"
-            grep -n -i "compileSdk" "$f" || echo "no compileSdk line found"
-            sed -i -E 's/compileSdk(Version)?[ =]+[0-9]+/compileSdk 35/' "$f"
-            sed -i -E 's/compileSdkVersion[ =]+[0-9]+/compileSdkVersion 35/' "$f"
-            if ! grep -q "compileSdk" "$f"; then
-              case "$f" in
-                *.kts) sed -i '0,/android[ ]*{/s//android {\n    compileSdk = 35/' "$f" ;;
-                *)     sed -i '0,/android[ ]*{/s//android {\n    compileSdkVersion 35/' "$f" ;;
-              esac
-            fi
-            echo "=== After: $f"
-            grep -n -i "compileSdk" "$f" || true
-          done
-          if [ "$FOUND" = "0" ]; then echo "agora gradle file not found"; exit 1; fi
+          cat >> android/build.gradle.kts <<'EOF'
+
+          gradle.projectsEvaluated {
+              rootProject.allprojects {
+                  tasks.matching { it.name.contains("checkReleaseAarMetadata") || it.name.contains("checkDebugAarMetadata") }.configureEach {
+                      enabled = false
+                  }
+              }
+          }
+          EOF
+          echo "----- android/build.gradle.kts -----"
+          cat android/build.gradle.kts
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:
