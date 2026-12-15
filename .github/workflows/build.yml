@@ -30,10 +30,10 @@ jobs:
       - run: flutter pub get
       - name: Fix plugin compileSdk
         run: |
-          for f in $(find $HOME/.pub-cache/hosted -path '*agora_rtc_engine*/android/build.gradle*'); do
+          for f in $(find $HOME/.pub-cache/hosted -path '*agora_rtc_engine*/android/build.gradle*' -not -path '*/example/*'); do
             echo "Patching $f"
             sed -i -E 's/compileSdk(Version)?[ =]+[0-9]+/compileSdkVersion 35/' "$f"
-            grep -n "compileSdk" "$f"
+            grep -n "compileSdk" "$f" || true
           done
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
